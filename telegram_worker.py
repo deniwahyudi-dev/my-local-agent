@@ -29,8 +29,24 @@ REMINDER_MINUTE_WIB = 0
 REMINDER_CHECK_INTERVAL_SEC = 20
 DEFAULT_MODEL = "qwen3.5:4b"
 
+HARDWARE_KEYWORDS = (
+    "baterai",
+    "batrei",
+    "batre",
+    "batery",
+    "battery",
+    "daya",
+    "charging",
+    "cas",
+    "ram",
+    "cpu",
+    "suhu",
+    "laptop",
+    "status",
+    "/status",
+)
 _SYSTEM_INTENT_RE = re.compile(
-    r"(?:^/status\b|\b(?:baterai|batre|batere|battery|ram|cpu|status\s+laptop|kondisi\s+laptop|cek\s+laptop|cek\s+port)\b|^\s*status\s*$)",
+    r"(?:^/status\b|\b(?:" + "|".join(re.escape(k) for k in HARDWARE_KEYWORDS if not k.startswith("/")) + r")\b)",
     re.IGNORECASE,
 )
 _SCHEDULE_INTENT_RE = re.compile(
@@ -102,29 +118,25 @@ def _format_system_reply(res: dict[str, Any]) -> str:
     bat = data.get("battery")
     ports = [p for p in data.get("ports", []) if p.get("in_use")]
 
-    if bat:
-        charge_label = "lagi dicas" if bat.get("power_plugged") else "pakai baterai"
-        bat_line = f"- Baterai: {bat.get('percent')}% ({charge_label})"
+    if bat is not None:
+        pct = round(float(bat.get("percent", 0)))
+        charge_txt = "lagi dicas" if bat.get("power_plugged") else "lagi nggak dicas"
+        bat_part = f"Baterai laptop sisa {pct}% ({charge_txt})"
     else:
-        bat_line = "- Baterai: nggak kebaca / tanpa baterai"
+        bat_part = "Baterai laptop nggak kebaca"
 
+    ram_used = round(float(ram.get("used_gb", 0)), 1)
+    ram_total = round(float(ram.get("total_gb", 0)), 1)
+    cpu_pct = round(float(data.get("cpu_percent", 0)))
+
+    summary = f"{bat_part}, RAM kepake {ram_used} / {ram_total} GB, CPU {cpu_pct}%."
     if ports:
         port_txt = ", ".join(
             f"{p['port']} ({p['process']})" if p.get("process") else str(p["port"])
             for p in ports
         )
-    else:
-        port_txt = "kosong semua"
-
-    return "\n".join(
-        [
-            "Kondisi laptop sekarang nih:",
-            bat_line,
-            f"- CPU: {data.get('cpu_percent')}%",
-            f"- RAM: {ram.get('used_gb')}/{ram.get('total_gb')} GB ({ram.get('percent')}%)",
-            f"- Port aktif: {port_txt}",
-        ]
-    )
+        summary += f" Port aktif: {port_txt}."
+    return summary
 
 
 def _format_schedules_reply(title: str, res: dict[str, Any], evening_only: bool = False) -> str:
