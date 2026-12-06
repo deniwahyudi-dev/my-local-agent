@@ -1,0 +1,25 @@
+# Virtual environment & cache
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime data & audit logs
+audit.jsonl
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.tmp
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+data/*.json
