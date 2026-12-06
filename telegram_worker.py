@@ -1,33 +1,54 @@
-"""Standalone Telegram Bot worker (long-polling) bridging Telegram to my-local-agent."""
+"""True Agentic Telegram Bot worker (long-polling + native Ollama tool calling + 60s reminder daemon)."""
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timedelta, timezone
+import inspect
+import json
 import os
 from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 import httpx
+import ollama
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 
-from divisions.assistant import get_finance_summary, get_schedules  # noqa: E402
-from divisions.media_brain import ask_local_ollama, parse_wa_to_ops  # noqa: E402
+from divisions.assistant import (  # noqa: E402
+    add_schedule,
+    delete_schedule,
+    get_due_unreminded_schedules,
+    get_finance_summary,
+    get_schedules,
+    manage_task,
+    mark_schedule_reminded,
+    record_transaction,
+    update_schedule,
+)
+from divisions.dev_tools import verify_web_deploy  # noqa: E402
+from divisions.memory import read_dev_notes, save_dev_note  # noqa: E402
 from divisions.security import log_stderr, redact_secrets  # noqa: E402
 from divisions.sys_iot import check_system_and_ports  # noqa: E402
 
 WIB = timezone(timedelta(hours=7))
+_HARI_ID = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+
 POLL_TIMEOUT_SEC = 30
 HTTP_TIMEOUT_SEC = 40.0
-REMINDER_HOUR_WIB = 18
-REMINDER_MINUTE_WIB = 0
-REMINDER_CHECK_INTERVAL_SEC = 20
+REMINDER_CHECK_INTERVAL_SEC = 60
+REMINDER_LEAD_MINUTES = 5
+MAX_HISTORY_MESSAGES = 10
+MAX_TOOL_ROUNDS = 5
+
+DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_MODEL = "qwen3.5:4b"
+OLLAMA_KEEP_ALIVE = "2m"
 
 HARDWARE_KEYWORDS = (
     "baterai",
@@ -46,28 +67,27 @@ HARDWARE_KEYWORDS = (
     "/status",
 )
 _SYSTEM_INTENT_RE = re.compile(
-    r"(?:^/status\b|\b(?:" + "|".join(re.escape(k) for k in HARDWARE_KEYWORDS if not k.startswith("/")) + r")\b)",
-    re.IGNORECASE,
-)
-_SCHEDULE_INTENT_RE = re.compile(
-    r"(?:\b(?:jam|pukul|besok|lusa|nanti\s+(?:malam|sore|siang|pagi)|hari\s+ini|"
-    r"senin|selasa|rabu|kamis|jumat|sabtu|minggu|jadwal|agenda|rapat|meeting|"
-    r"ketemuan|nongkrong|booking|pijet|pijat|janji|acara|tanggal|tgl)\b|"
-    r"\b\d{1,2}[:.]\d{2}\b|\b\d{4}-\d{2}-\d{2}\b)",
-    re.IGNORECASE,
-)
-_FINANCE_INTENT_RE = re.compile(
-    r"(?:\brp\.?\s*\d+|\b\d+(?:[.,]\d+)?\s*(?:rb|ribu|k|jt|juta)\b|"
-    r"(?:\b(?:bayar|beli|jajan|makan|ngopi|transfer|dp|gaji|pemasukan|pengeluaran|"
-    r"income|expense|ongkir|bensin|parkir|tagihan)\b.*\b\d+\b|"
-    r"\b\d+\b.*\b(?:bayar|beli|jajan|makan|ngopi|transfer|dp|gaji|pemasukan|pengeluaran)\b))",
+    r"(?:^/status\b|\b(?:"
+    + "|".join(re.escape(k) for k in HARDWARE_KEYWORDS if not k.startswith("/"))
+    + r")\b)",
     re.IGNORECASE,
 )
 
-_CASUAL_CHAT_CONTEXT = (
-    "Kamu adalah asisten pribadi Deni yang santai, singkat, dan akrab (pakai Bahasa Indonesia sehari-hari "
-    "yang natural, nggak kaku, maksimal 2-3 kalimat). Jangan pakai bahasa formal berlebihan."
-)
+AGENT_TOOLS: list[Callable[..., Any]] = [
+    add_schedule,
+    get_schedules,
+    delete_schedule,
+    update_schedule,
+    record_transaction,
+    get_finance_summary,
+    manage_task,
+    check_system_and_ports,
+    verify_web_deploy,
+    save_dev_note,
+    read_dev_notes,
+]
+TOOL_MAP: dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in AGENT_TOOLS}
+_CHAT_HISTORY: dict[str, deque[dict[str, Any]]] = {}
 
 
 def _now_wib() -> datetime:
@@ -100,15 +120,6 @@ def _send_message(client: httpx.Client, api_base: str, chat_id: str, text: str, 
             log_stderr(f"Gagal mengirim pesan Telegram: {_safe_err(exc, token)}")
 
 
-def _friendly_date_label(date_str: str) -> str:
-    today = _now_wib().date()
-    if date_str == today.isoformat():
-        return f"hari ini ({date_str})"
-    if date_str == (today + timedelta(days=1)).isoformat():
-        return f"besok ({date_str})"
-    return date_str
-
-
 def _format_system_reply(res: dict[str, Any]) -> str:
     if res.get("status") != "success":
         return f"Waduh, gagal cek kondisi laptop nih: {res.get('hint', 'coba lagi bentar ya.')}"
@@ -139,14 +150,11 @@ def _format_system_reply(res: dict[str, Any]) -> str:
     return summary
 
 
-def _format_schedules_reply(title: str, res: dict[str, Any], evening_only: bool = False) -> str:
+def _format_schedules_reply(title: str, res: dict[str, Any]) -> str:
     if res.get("status") != "success":
         return f"Gagal ambil jadwal nih: {res.get('hint', 'coba lagi ya.')}"
 
     schedules: list[dict[str, Any]] = res.get("data", {}).get("schedules", [])
-    if evening_only:
-        schedules = [s for s in schedules if str(s.get("start_time", "")) >= "18:00"]
-
     if not schedules:
         return f"{title}\nMasih kosong, santai dulu."
 
@@ -154,7 +162,7 @@ def _format_schedules_reply(title: str, res: dict[str, Any], evening_only: bool 
     for item in schedules:
         note = f" ({item['notes']})" if item.get("notes") else ""
         lines.append(
-            f"- {item.get('start_time', '?')}-{item.get('end_time', '?')} | "
+            f"- [#{item.get('id')}] {item.get('start_time', '?')}-{item.get('end_time', '?')} | "
             f"{item.get('title', 'Tanpa judul')}{note}"
         )
     return "\n".join(lines)
@@ -185,109 +193,194 @@ def _format_finance_reply(period: str, res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_wa_ops_reply(res: dict[str, Any]) -> str:
-    data = res.get("data") or {}
-    extracted = data.get("extracted")
-    save_results = data.get("save_results") or {}
+def _build_agent_system_prompt() -> str:
+    now = _now_wib()
+    tomorrow = now + timedelta(days=1)
+    today_label = f"{_HARI_ID[now.weekday()]}, {now.strftime('%Y-%m-%d')}"
+    tomorrow_label = f"{_HARI_ID[tomorrow.weekday()]}, {tomorrow.strftime('%Y-%m-%d')}"
+    return (
+        f"Hari ini: {today_label}, jam {now.strftime('%H:%M')} WIB. Besok: {tomorrow_label}.\n"
+        "Kamu adalah asisten pribadi Deni di Telegram yang santai, singkat, akrab, dan langsung membantu "
+        "(pakai Bahasa Indonesia sehari-hari yang natural).\n"
+        "Gunakan tools yang tersedia setiap kali Deni ingin mencatat/melihat/mengubah/menghapus jadwal, "
+        "mencatat/cek keuangan, kelola tugas, cek sistem/port, cek status deploy website, atau simpan/baca catatan dev.\n"
+        "ATURAN PENTING:\n"
+        "1. Bandingkan jam yang disebut user dengan jam saat ini (WIB). Jika jam tersebut BELUM terlewati hari ini "
+        "(contoh: sekarang jam 17:40 WIB dan user bilang 'malam jam 11' / '23:00'), WAJIB pakai tanggal HARI INI, BUKAN besok.\n"
+        "2. Judul jadwal diisi sesuai inti aktivitas dari pesan user (misal 'Tidur', 'Ketemuan teman'), jangan mengarang label generik.\n"
+        "3. Saat user mengoreksi jadwal sebelumnya, cek ID jadwal (atau panggil get_schedules dulu) lalu gunakan update_schedule atau delete_schedule.\n"
+        "4. Untuk add_schedule, jika durasi tidak disebut, isi end_time 1 jam setelah start_time (maks 23:59).\n"
+        "5. Jawab singkat dan natural (maks 2-4 kalimat) setelah memanggil tool; sertakan ID jadwal jika menambah/mengubah jadwal agar mudah dikoreksi."
+    )
 
-    if not extracted:
-        return f"Waduh, gagal proses pesannya nih: {res.get('hint', 'coba ulang ya.')}"
 
-    parts: list[str] = []
-    sched_res = save_results.get("schedule")
-    if sched_res:
-        if sched_res.get("status") == "success":
-            s = sched_res.get("data", {})
-            date_lbl = _friendly_date_label(str(s.get("date", "")))
-            loc = f" di {s['notes']}" if s.get("notes") else ""
-            parts.append(f"{s.get('title')} {date_lbl} jam {s.get('start_time')}{loc}")
+def _coerce_tool_args(fn: Callable[..., Any], raw_args: Any) -> dict[str, Any]:
+    """Normalize tool arguments returned by Ollama (e.g., stringified JSON or string ints)."""
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            raw_args = {}
+    if not isinstance(raw_args, dict):
+        return {}
+
+    sig = inspect.signature(fn)
+    coerced: dict[str, Any] = {}
+    for key, val in raw_args.items():
+        if key not in sig.parameters:
+            continue
+        ann = str(sig.parameters[key].annotation)
+        if val is not None and "int" in ann and isinstance(val, str) and val.strip().lstrip("-").isdigit():
+            coerced[key] = int(val.strip())
         else:
-            parts.append(f"(jadwal gagal disimpan: {sched_res.get('hint')})")
+            coerced[key] = val
+    return coerced
 
-    fin_res = save_results.get("finance")
-    if fin_res:
-        if fin_res.get("status") == "success":
-            f = fin_res.get("data", {})
-            jenis = "pemasukan" if f.get("tx_type") == "income" else "pengeluaran"
-            desc = f" ({f['description']})" if f.get("description") else ""
-            parts.append(f"{jenis} {_format_rupiah(int(f.get('amount', 0)))}{desc}")
+
+def _run_agent_turn(chat_id: str, user_text: str) -> str:
+    """Run native Ollama tool-calling loop with per-chat 10-message sliding history."""
+    history = _CHAT_HISTORY.setdefault(chat_id, deque(maxlen=MAX_HISTORY_MESSAGES))
+    clean_user = redact_secrets(user_text)
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_agent_system_prompt()},
+        *list(history),
+        {"role": "user", "content": clean_user},
+    ]
+
+    ollama_host = os.getenv("OLLAMA_HOST", DEFAULT_OLLAMA_HOST) or DEFAULT_OLLAMA_HOST
+    client = ollama.Client(host=ollama_host, timeout=60.0)
+
+    final_reply = ""
+    try:
+        for _ in range(MAX_TOOL_ROUNDS):
+            response = client.chat(
+                model=DEFAULT_MODEL,
+                messages=messages,
+                tools=AGENT_TOOLS,
+                think=False,
+                keep_alive=OLLAMA_KEEP_ALIVE,
+            )
+            msg = response.message
+            tool_calls = getattr(msg, "tool_calls", None) or []
+
+            if not tool_calls:
+                final_reply = redact_secrets((msg.content or "").strip())
+                break
+
+            assistant_entry: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        }
+                    }
+                    for tc in tool_calls
+                ],
+            }
+            messages.append(assistant_entry)
+
+            for tc in tool_calls:
+                fn_name = tc.function.name
+                fn = TOOL_MAP.get(fn_name)
+                if fn is None:
+                    tool_output: Any = {
+                        "status": "error",
+                        "data": None,
+                        "hint": f"Tool '{fn_name}' tidak tersedia.",
+                    }
+                else:
+                    try:
+                        args = _coerce_tool_args(fn, tc.function.arguments)
+                        tool_output = fn(**args)
+                    except Exception as exc:
+                        tool_output = {
+                            "status": "error",
+                            "data": None,
+                            "hint": f"Gagal menjalankan {fn_name}: {exc}",
+                        }
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "content": redact_secrets(json.dumps(tool_output, ensure_ascii=False)),
+                    }
+                )
         else:
-            parts.append(f"(keuangan gagal disimpan: {fin_res.get('hint')})")
+            final_reply = "Proses tool kepanjangan nih, coba ulang dengan pesan yang lebih singkat ya."
+    except Exception as exc:
+        log_stderr(f"Ollama agent error: {redact_secrets(str(exc))}")
+        return "Lagi susah konek ke Ollama lokal nih, pastikan Ollama aktif lalu coba lagi ya."
 
-    if not parts:
-        return f"Udah kebaca sih, tapi belum ada yang kesimpan: {res.get('hint', '')}"
+    if not final_reply:
+        final_reply = "Siap, sudah diproses ya."
 
-    if len(parts) == 1 and not parts[0].startswith("("):
-        return f"Oke siap, udah dicatet ya: {parts[0]}."
-    return "Oke siap, udah dicatet ya:\n- " + "\n- ".join(parts)
+    history.append({"role": "user", "content": clean_user})
+    history.append({"role": "assistant", "content": final_reply})
+    return final_reply
 
 
-def _handle_text(text: str) -> str:
+def _handle_text(text: str, chat_id: str = "default") -> str:
     stripped = text.strip()
     lower = stripped.lower()
 
+    # Fast path 0-detik: slash commands
     if lower.startswith("/start") or lower.startswith("/help"):
         return (
-            "Halo! Bot asisten lokal udah aktif nih.\n"
-            "- Kirim chat jadwal/booking atau pengeluaran -> langsung aku catet otomatis.\n"
+            "Halo! Asisten agentic lokal udah aktif nih.\n"
             "- /jadwal : cek jadwal hari ini.\n"
-            "- /keuangan [today|week|month] : cek ringkasan uang.\n"
+            "- /keuangan [today|week|month] : cek ringkasan keuangan.\n"
             "- /status (atau tanya baterai/RAM/CPU) : cek kondisi laptop.\n"
-            "- Ngobrol biasa juga bisa langsung chat aja."
+            "- Chat bebas untuk tambah/ubah/hapus jadwal, catat uang, kelola tugas, cek web, atau ngobrol."
         )
 
     if lower.startswith("/jadwal"):
         today_str = _now_wib().strftime("%Y-%m-%d")
-        res = get_schedules(date=today_str)
-        return _format_schedules_reply(f"Jadwal hari ini ({today_str}):", res)
+        return _format_schedules_reply(f"Jadwal hari ini ({today_str}):", get_schedules(date=today_str))
 
     if lower.startswith("/keuangan"):
         parts = stripped.split()
         period = parts[1].lower() if len(parts) > 1 and parts[1].lower() in ("today", "week", "month") else "month"
-        res = get_finance_summary(period=period)
-        return _format_finance_reply(period, res)
+        return _format_finance_reply(period, get_finance_summary(period=period))
 
+    # Fast path 0-detik: pengecekan cepat hardware
     if _SYSTEM_INTENT_RE.search(stripped):
         return _format_system_reply(check_system_and_ports())
 
-    if _SCHEDULE_INTENT_RE.search(stripped) or _FINANCE_INTENT_RE.search(stripped):
-        res = parse_wa_to_ops(raw_text=stripped, auto_save=True, model=DEFAULT_MODEL)
-        return _format_wa_ops_reply(res)
-
-    chat_res = ask_local_ollama(prompt=stripped, context=_CASUAL_CHAT_CONTEXT, model=DEFAULT_MODEL)
-    if chat_res.get("status") == "success":
-        return str(chat_res.get("data", {}).get("reply") or "Siap, ada yang bisa aku bantu?")
-    return f"Lagi agak susah konek ke Ollama nih: {chat_res.get('hint', 'coba bentar lagi ya.')}"
+    # True Agentic Tool-Calling Loop
+    return _run_agent_turn(chat_id, stripped)
 
 
-def _evening_reminder_loop(
-    api_base: str, allowed_chat_id: str, token: str, stop_event: threading.Event
+def _reminder_daemon_loop(
+    api_base: str,
+    allowed_chat_id: str,
+    token: str,
+    stop_event: threading.Event,
 ) -> None:
-    """Send daily evening schedule reminder at 18:00 WIB."""
-    now_start = _now_wib()
-    last_reminded_date = (
-        now_start.strftime("%Y-%m-%d")
-        if (now_start.hour, now_start.minute) > (REMINDER_HOUR_WIB, REMINDER_MINUTE_WIB + 5)
-        else ""
-    )
-
+    """Check every 60s for today's unreminded schedules due now or within 5 minutes."""
     with httpx.Client(timeout=15.0) as reminder_client:
         while not stop_event.is_set():
-            now = _now_wib()
-            today_str = now.strftime("%Y-%m-%d")
-            if (
-                last_reminded_date != today_str
-                and (now.hour, now.minute) >= (REMINDER_HOUR_WIB, REMINDER_MINUTE_WIB)
-            ):
-                last_reminded_date = today_str
-                res = get_schedules(date=today_str)
-                msg = _format_schedules_reply(
-                    f"Pengingat jadwal malam ini ({today_str} - 18:00 WIB):",
-                    res,
-                    evening_only=True,
+            try:
+                now = _now_wib()
+                due_items = get_due_unreminded_schedules(
+                    date_str=now.strftime("%Y-%m-%d"),
+                    now_hhmm=now.strftime("%H:%M"),
+                    lead_minutes=REMINDER_LEAD_MINUTES,
                 )
-                _send_message(reminder_client, api_base, allowed_chat_id, msg, token=token)
-                log_stderr(f"Pengingat jadwal malam 18:00 WIB dikirim untuk {today_str}.")
+                for item in due_items:
+                    note = f" ({item['notes']})" if item.get("notes") else ""
+                    msg = (
+                        f"Pengingat jadwal nih! [#{item['id']}] {item['title']} "
+                        f"mulai jam {item['start_time']}-{item['end_time']}{note}."
+                    )
+                    _send_message(reminder_client, api_base, allowed_chat_id, msg, token=token)
+                    mark_schedule_reminded(int(item["id"]))
+                    log_stderr(f"Pengingat jadwal ID {item['id']} ({item['title']}) terkirim.")
+            except Exception as exc:
+                log_stderr(f"Error daemon pengingat: {_safe_err(exc, token)}")
 
             stop_event.wait(REMINDER_CHECK_INTERVAL_SEC)
 
@@ -306,14 +399,17 @@ def run_worker() -> None:
     api_base = f"https://api.telegram.org/bot{token}"
     stop_event = threading.Event()
     reminder_thread = threading.Thread(
-        target=_evening_reminder_loop,
+        target=_reminder_daemon_loop,
         args=(api_base, allowed_chat_id, token, stop_event),
         daemon=True,
-        name="evening-reminder",
+        name="schedule-reminder-daemon",
     )
     reminder_thread.start()
 
-    log_stderr(f"telegram_worker.py aktif (model={DEFAULT_MODEL}, long-polling + pengingat 18:00 WIB).")
+    log_stderr(
+        f"telegram_worker.py aktif (agentic model={DEFAULT_MODEL}, "
+        f"{len(AGENT_TOOLS)} tools, reminder daemon 60s)."
+    )
     offset: int | None = None
 
     try:
@@ -352,7 +448,7 @@ def run_worker() -> None:
                         if not text:
                             continue
 
-                        reply = _handle_text(text)
+                        reply = _handle_text(text, chat_id=chat_id)
                         _send_message(client, api_base, allowed_chat_id, reply, token=token)
 
                 except httpx.TimeoutException:

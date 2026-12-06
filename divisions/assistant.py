@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     end_time TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'umum',
     notes TEXT NOT NULL DEFAULT '',
+    reminded INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_date ON schedules(date, start_time);
@@ -64,6 +65,9 @@ def _db() -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     try:
         conn.executescript(_SCHEMA)
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "reminded" not in cols:
+            conn.execute("ALTER TABLE schedules ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0")
         yield conn
         conn.commit()
     except Exception:
@@ -388,10 +392,168 @@ def manage_task(
         return _db_error(exc)
 
 
+@audit_logged("delete_schedule")
+def delete_schedule(schedule_id: int) -> dict[str, Any]:
+    """Menghapus jadwal berdasarkan schedule_id dari data/personal.db."""
+    if isinstance(schedule_id, bool) or not isinstance(schedule_id, int) or schedule_id <= 0:
+        return make_response(
+            "error",
+            {"schedule_id": schedule_id},
+            "schedule_id wajib bilangan bulat positif. Gunakan get_schedules untuk melihat ID jadwal.",
+        )
+
+    try:
+        with _db() as conn:
+            row = conn.execute(
+                "SELECT id, title, date, start_time, end_time, category, notes FROM schedules WHERE id = ?",
+                (schedule_id,),
+            ).fetchone()
+            if row is None:
+                return make_response(
+                    "error",
+                    {"schedule_id": schedule_id},
+                    f"Jadwal dengan ID {schedule_id} tidak ditemukan. Gunakan get_schedules untuk melihat daftar jadwal.",
+                )
+            deleted = dict(row)
+            conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+    except sqlite3.Error as exc:
+        return _db_error(exc)
+
+    return make_response("success", {"deleted": deleted}, f"Jadwal ID {schedule_id} berhasil dihapus.")
+
+
+@audit_logged("update_schedule")
+def update_schedule(
+    schedule_id: int,
+    date: str | None = None,
+    start_time: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Memperbarui tanggal, jam mulai, dan/atau judul jadwal berdasarkan schedule_id (dengan cek bentrok)."""
+    if isinstance(schedule_id, bool) or not isinstance(schedule_id, int) or schedule_id <= 0:
+        return make_response(
+            "error",
+            {"schedule_id": schedule_id},
+            "schedule_id wajib bilangan bulat positif. Gunakan get_schedules untuk melihat ID jadwal.",
+        )
+
+    if date is None and start_time is None and title is None:
+        return make_response(
+            "error",
+            {"schedule_id": schedule_id},
+            "Minimal satu field (date, start_time, atau title) harus diisi untuk diperbarui.",
+        )
+
+    try:
+        with _db() as conn:
+            row = conn.execute(
+                "SELECT id, title, date, start_time, end_time, category, notes, reminded FROM schedules WHERE id = ?",
+                (schedule_id,),
+            ).fetchone()
+            if row is None:
+                return make_response(
+                    "error",
+                    {"schedule_id": schedule_id},
+                    f"Jadwal dengan ID {schedule_id} tidak ditemukan. Gunakan get_schedules untuk melihat daftar jadwal.",
+                )
+
+            new_title = row["title"]
+            if title is not None:
+                cleaned = _clean_text(title, MAX_TEXT_LENGTH)
+                if not cleaned:
+                    return make_response("error", {"title": title}, "title tidak boleh kosong.")
+                new_title = cleaned
+
+            new_date = row["date"]
+            if date is not None:
+                norm_date = _parse_date(date)
+                if norm_date is None:
+                    return make_response("error", {"date": date}, "Format tanggal harus YYYY-MM-DD.")
+                new_date = norm_date
+
+            new_start = row["start_time"]
+            new_end = row["end_time"]
+            if start_time is not None:
+                norm_start = _parse_time(start_time)
+                if norm_start is None:
+                    return make_response("error", {"start_time": start_time}, "Format jam harus HH:MM (24 jam).")
+                old_start_dt = datetime.strptime(f"{row['date']} {row['start_time']}", "%Y-%m-%d %H:%M")
+                old_end_dt = datetime.strptime(f"{row['date']} {row['end_time']}", "%Y-%m-%d %H:%M")
+                duration = old_end_dt - old_start_dt
+                if duration <= timedelta(0):
+                    duration = timedelta(hours=1)
+                new_start_dt = datetime.strptime(f"{new_date} {norm_start}", "%Y-%m-%d %H:%M")
+                new_end_dt = new_start_dt + duration
+                new_start = norm_start
+                new_end = "23:59" if new_end_dt.date() != new_start_dt.date() else new_end_dt.strftime("%H:%M")
+                if new_end <= new_start:
+                    new_end = "23:59"
+
+            conflicts = conn.execute(
+                "SELECT id, title, date, start_time, end_time, category FROM schedules "
+                "WHERE date = ? AND id != ? AND start_time < ? AND end_time > ? ORDER BY start_time",
+                (new_date, schedule_id, new_end, new_start),
+            ).fetchall()
+            if conflicts:
+                return make_response(
+                    "error",
+                    {"conflicts": _rows(conflicts)},
+                    "Jadwal baru bentrok dengan jadwal lain. Pilih jam yang tidak tumpang tindih.",
+                )
+
+            reset_reminded = 0 if (date is not None or start_time is not None) else int(row["reminded"])
+            conn.execute(
+                "UPDATE schedules SET title = ?, date = ?, start_time = ?, end_time = ?, reminded = ? WHERE id = ?",
+                (new_title, new_date, new_start, new_end, reset_reminded, schedule_id),
+            )
+    except sqlite3.Error as exc:
+        return _db_error(exc)
+
+    return make_response(
+        "success",
+        {
+            "id": schedule_id,
+            "title": new_title,
+            "date": new_date,
+            "start_time": new_start,
+            "end_time": new_end,
+            "category": row["category"],
+            "notes": row["notes"],
+        },
+        f"Jadwal ID {schedule_id} berhasil diperbarui.",
+    )
+
+
+def get_due_unreminded_schedules(
+    date_str: str,
+    now_hhmm: str,
+    lead_minutes: int = 5,
+) -> list[dict[str, Any]]:
+    """Return today's unreminded schedules whose start_time is within lead_minutes or already due."""
+    now_dt = datetime.strptime(f"{date_str} {now_hhmm}", "%Y-%m-%d %H:%M")
+    cutoff_dt = now_dt + timedelta(minutes=max(0, lead_minutes))
+    cutoff_hhmm = "23:59" if cutoff_dt.date() != now_dt.date() else cutoff_dt.strftime("%H:%M")
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, date, start_time, end_time, category, notes FROM schedules "
+            "WHERE date = ? AND reminded = 0 AND start_time <= ? ORDER BY start_time, id",
+            (date_str, cutoff_hhmm),
+        ).fetchall()
+    return _rows(rows)
+
+
+def mark_schedule_reminded(schedule_id: int) -> None:
+    """Mark a schedule as reminded (reminded = 1)."""
+    with _db() as conn:
+        conn.execute("UPDATE schedules SET reminded = 1 WHERE id = ?", (schedule_id,))
+
+
 def register_assistant_tools(mcp: FastMCP) -> None:
     """Register assistant division tools onto the FastMCP server instance."""
     mcp.tool()(add_schedule)
     mcp.tool()(get_schedules)
+    mcp.tool()(delete_schedule)
+    mcp.tool()(update_schedule)
     mcp.tool()(record_transaction)
     mcp.tool()(get_finance_summary)
     mcp.tool()(manage_task)

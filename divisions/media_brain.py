@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -24,6 +24,7 @@ MAX_DESC_CHARS = 1500
 MAX_TRANSCRIPT_CHARS = 3000
 VALID_OPS_TYPES = ("schedule", "finance", "both")
 VALID_FINANCE_TYPES = ("income", "expense")
+WIB = timezone(timedelta(hours=7))
 _HARI_ID = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
 
 _SYSTEM_INSTRUCTION = (
@@ -134,30 +135,42 @@ def _extract_date_and_times(datetime_str: str) -> tuple[str, str, str]:
     return date_part, start_dt.strftime("%H:%M"), end_time
 
 
+def _summarize_fallback_title(raw_text: str) -> str:
+    """Derive a concise activity title directly from user text without static generic labels."""
+    cleaned = re.sub(r"^\s*(?:mas\s+deni|deni|tolong|catet|catat|ingetin|ingatkan)[,:\s-]+", "", raw_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?")
+    return (cleaned[:60].strip() if cleaned else raw_text.strip()[:60]) or "Aktivitas"
+
+
 @audit_logged("parse_wa_to_ops")
 def parse_wa_to_ops(
     raw_text: str,
     auto_save: bool = False,
     model: str = DEFAULT_OLLAMA_MODEL,
 ) -> dict[str, Any]:
-    """Mengekstrak teks chat WhatsApp menjadi JSON jadwal/keuangan via Ollama lokal, opsional simpan ke personal.db."""
+    """Mengekstrak teks pesan menjadi JSON jadwal/keuangan via Ollama lokal, opsional simpan ke personal.db."""
     clean_text = redact_secrets((raw_text or "").strip())
     if not clean_text:
         return make_response("error", None, "raw_text tidak boleh kosong.")
 
     clean_model = (model or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
-    now = datetime.now()
+    now = datetime.now(WIB)
     tomorrow = now + timedelta(days=1)
     today_label = f"{_HARI_ID[now.weekday()]}, {now.strftime('%Y-%m-%d')}"
     tomorrow_label = f"{_HARI_ID[tomorrow.weekday()]}, {tomorrow.strftime('%Y-%m-%d')}"
 
     system_prompt = (
-        f"Hari ini: {today_label} (jam {now.strftime('%H:%M')}). Besok: {tomorrow_label}. "
+        f"Hari ini: {today_label} (jam {now.strftime('%H:%M')} WIB). Besok: {tomorrow_label}. "
         "Anda adalah parser data operasional yang hanya mengeluarkan JSON valid sesuai skema. "
-        "Pengguna aplikasi ini adalah Deni (penyedia jasa pijet panggilan & developer). "
-        "Sapaan 'Mas Deni' bukan nama klien. Jika chat berisi pembayaran/DP masuk ke Deni, "
-        "klasifikasikan finance_type sebagai 'income'; jika pengeluaran atau belanja, klasifikasikan sebagai 'expense'. "
-        "Isi client_or_title secara akurat sesuai konteks asli pesan user, jangan mengarang judul default yang tidak ada di pesan."
+        "Pengguna aplikasi ini adalah Deni. Sapaan 'Mas Deni' bukan nama klien. "
+        "Jika pesan berisi pembayaran/DP/pemasukan masuk ke Deni, klasifikasikan finance_type sebagai 'income'; "
+        "jika pengeluaran atau belanja, klasifikasikan sebagai 'expense'. "
+        "Jika judul tidak disebut eksplisit, rangkum inti aktivitas singkat langsung dari teks user "
+        "(misalnya 'Tidur' atau 'Ketemuan teman'), jangan pernah mengarang label generik. "
+        "ATURAN TANGGAL WAJIB: Bandingkan jam yang disebut user dengan jam saat ini (WIB). "
+        "Jika jam tersebut BELUM terlewati hari ini (contoh: sekarang jam 17:40 WIB dan user menyebut "
+        "'malam jam 11' atau '23:00'), WAJIB gunakan tanggal HARI INI, BUKAN besok. "
+        "Gunakan tanggal besok hanya jika user eksplisit menyebut 'besok' atau jam tersebut sudah terlewati hari ini."
     )
 
     schema_prompt = (
@@ -240,7 +253,7 @@ def parse_wa_to_ops(
     save_results: dict[str, Any] = {}
     errors: list[str] = []
     date_part, start_time, end_time = _extract_date_and_times(extracted["datetime_str"])
-    title = extracted["client_or_title"] or "Agenda WhatsApp"
+    title = extracted["client_or_title"] or _summarize_fallback_title(clean_text)
 
     if op_type in ("schedule", "both"):
         sched_res = add_schedule(
