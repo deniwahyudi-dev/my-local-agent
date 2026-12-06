@@ -64,6 +64,19 @@ def check_system_and_ports(ports: list[int] | None = None) -> dict[str, Any]:
     try:
         cpu_percent = psutil.cpu_percent(interval=0.5)
         mem = psutil.virtual_memory()
+        bat_raw = psutil.sensors_battery()
+        battery: dict[str, Any] | None = None
+        if bat_raw is not None:
+            battery = {
+                "percent": round(float(bat_raw.percent), 1),
+                "power_plugged": bool(bat_raw.power_plugged),
+                "status": "charging" if bat_raw.power_plugged else "discharging",
+                "secs_left": (
+                    int(bat_raw.secsleft)
+                    if isinstance(bat_raw.secsleft, int) and bat_raw.secsleft >= 0
+                    else None
+                ),
+            }
 
         procs: list[dict[str, Any]] = []
         for proc in psutil.process_iter(["pid", "name", "memory_info"]):
@@ -125,6 +138,7 @@ def check_system_and_ports(ports: list[int] | None = None) -> dict[str, Any]:
                 "available_gb": _gb(mem.available),
                 "percent": mem.percent,
             },
+            "battery": battery,
             "top_ram_processes": procs[:TOP_PROCESS_COUNT],
             "ports": port_status,
         },

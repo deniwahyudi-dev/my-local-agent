@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -16,8 +17,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 
 from divisions.assistant import get_finance_summary, get_schedules  # noqa: E402
-from divisions.media_brain import parse_wa_to_ops  # noqa: E402
+from divisions.media_brain import ask_local_ollama, parse_wa_to_ops  # noqa: E402
 from divisions.security import log_stderr, redact_secrets  # noqa: E402
+from divisions.sys_iot import check_system_and_ports  # noqa: E402
 
 WIB = timezone(timedelta(hours=7))
 POLL_TIMEOUT_SEC = 30
@@ -25,7 +27,31 @@ HTTP_TIMEOUT_SEC = 40.0
 REMINDER_HOUR_WIB = 18
 REMINDER_MINUTE_WIB = 0
 REMINDER_CHECK_INTERVAL_SEC = 20
-DEFAULT_WA_MODEL = "qwen2.5:1.5b"
+DEFAULT_MODEL = "qwen3.5:4b"
+
+_SYSTEM_INTENT_RE = re.compile(
+    r"(?:^/status\b|\b(?:baterai|batre|batere|battery|ram|cpu|status\s+laptop|kondisi\s+laptop|cek\s+laptop|cek\s+port)\b|^\s*status\s*$)",
+    re.IGNORECASE,
+)
+_SCHEDULE_INTENT_RE = re.compile(
+    r"(?:\b(?:jam|pukul|besok|lusa|nanti\s+(?:malam|sore|siang|pagi)|hari\s+ini|"
+    r"senin|selasa|rabu|kamis|jumat|sabtu|minggu|jadwal|agenda|rapat|meeting|"
+    r"ketemuan|nongkrong|booking|pijet|pijat|janji|acara|tanggal|tgl)\b|"
+    r"\b\d{1,2}[:.]\d{2}\b|\b\d{4}-\d{2}-\d{2}\b)",
+    re.IGNORECASE,
+)
+_FINANCE_INTENT_RE = re.compile(
+    r"(?:\brp\.?\s*\d+|\b\d+(?:[.,]\d+)?\s*(?:rb|ribu|k|jt|juta)\b|"
+    r"(?:\b(?:bayar|beli|jajan|makan|ngopi|transfer|dp|gaji|pemasukan|pengeluaran|"
+    r"income|expense|ongkir|bensin|parkir|tagihan)\b.*\b\d+\b|"
+    r"\b\d+\b.*\b(?:bayar|beli|jajan|makan|ngopi|transfer|dp|gaji|pemasukan|pengeluaran)\b))",
+    re.IGNORECASE,
+)
+
+_CASUAL_CHAT_CONTEXT = (
+    "Kamu adalah asisten pribadi Deni yang santai, singkat, dan akrab (pakai Bahasa Indonesia sehari-hari "
+    "yang natural, nggak kaku, maksimal 2-3 kalimat). Jangan pakai bahasa formal berlebihan."
+)
 
 
 def _now_wib() -> datetime:
@@ -58,43 +84,85 @@ def _send_message(client: httpx.Client, api_base: str, chat_id: str, text: str, 
             log_stderr(f"Gagal mengirim pesan Telegram: {_safe_err(exc, token)}")
 
 
+def _friendly_date_label(date_str: str) -> str:
+    today = _now_wib().date()
+    if date_str == today.isoformat():
+        return f"hari ini ({date_str})"
+    if date_str == (today + timedelta(days=1)).isoformat():
+        return f"besok ({date_str})"
+    return date_str
+
+
+def _format_system_reply(res: dict[str, Any]) -> str:
+    if res.get("status") != "success":
+        return f"Waduh, gagal cek kondisi laptop nih: {res.get('hint', 'coba lagi bentar ya.')}"
+
+    data = res.get("data") or {}
+    ram = data.get("ram") or {}
+    bat = data.get("battery")
+    ports = [p for p in data.get("ports", []) if p.get("in_use")]
+
+    if bat:
+        charge_label = "lagi dicas" if bat.get("power_plugged") else "pakai baterai"
+        bat_line = f"- Baterai: {bat.get('percent')}% ({charge_label})"
+    else:
+        bat_line = "- Baterai: nggak kebaca / tanpa baterai"
+
+    if ports:
+        port_txt = ", ".join(
+            f"{p['port']} ({p['process']})" if p.get("process") else str(p["port"])
+            for p in ports
+        )
+    else:
+        port_txt = "kosong semua"
+
+    return "\n".join(
+        [
+            "Kondisi laptop sekarang nih:",
+            bat_line,
+            f"- CPU: {data.get('cpu_percent')}%",
+            f"- RAM: {ram.get('used_gb')}/{ram.get('total_gb')} GB ({ram.get('percent')}%)",
+            f"- Port aktif: {port_txt}",
+        ]
+    )
+
+
 def _format_schedules_reply(title: str, res: dict[str, Any], evening_only: bool = False) -> str:
     if res.get("status") != "success":
-        return f"Gagal mengambil jadwal: {res.get('hint', 'Terjadi kesalahan.')}"
+        return f"Gagal ambil jadwal nih: {res.get('hint', 'coba lagi ya.')}"
 
     schedules: list[dict[str, Any]] = res.get("data", {}).get("schedules", [])
     if evening_only:
         schedules = [s for s in schedules if str(s.get("start_time", "")) >= "18:00"]
 
     if not schedules:
-        return f"{title}\nBelum ada jadwal."
+        return f"{title}\nMasih kosong, santai dulu."
 
     lines = [title]
     for item in schedules:
         note = f" ({item['notes']})" if item.get("notes") else ""
         lines.append(
             f"- {item.get('start_time', '?')}-{item.get('end_time', '?')} | "
-            f"{item.get('title', 'Tanpa judul')} [{item.get('category', 'umum')}]{note}"
+            f"{item.get('title', 'Tanpa judul')}{note}"
         )
     return "\n".join(lines)
 
 
 def _format_finance_reply(period: str, res: dict[str, Any]) -> str:
     if res.get("status") != "success":
-        return f"Gagal mengambil ringkasan keuangan: {res.get('hint', 'Terjadi kesalahan.')}"
+        return f"Gagal ambil data keuangan nih: {res.get('hint', 'coba lagi ya.')}"
 
     data = res.get("data", {})
     lines = [
-        f"Ringkasan Keuangan ({period}: {data.get('from')} s/d {data.get('to')})",
-        f"- Pemasukan : {_format_rupiah(int(data.get('total_income', 0)))}",
+        f"Ringkasan keuangan ({period}: {data.get('from')} s/d {data.get('to')}):",
+        f"- Pemasukan: {_format_rupiah(int(data.get('total_income', 0)))}",
         f"- Pengeluaran: {_format_rupiah(int(data.get('total_expense', 0)))}",
-        f"- Saldo Bersih: {_format_rupiah(int(data.get('net_balance', 0)))}",
-        f"- Jumlah Transaksi: {data.get('transaction_count', 0)}",
+        f"- Saldo bersih: {_format_rupiah(int(data.get('net_balance', 0)))}",
     ]
 
     recent = data.get("recent_transactions", [])[:5]
     if recent:
-        lines.append("\nTransaksi Terbaru:")
+        lines.append("\nTerbaru:")
         for tx in recent:
             sign = "+" if tx.get("tx_type") == "income" else "-"
             desc = f" ({tx['description']})" if tx.get("description") else ""
@@ -111,45 +179,35 @@ def _format_wa_ops_reply(res: dict[str, Any]) -> str:
     save_results = data.get("save_results") or {}
 
     if not extracted:
-        return f"Gagal memproses pesan: {res.get('hint', 'Terjadi kesalahan.')}"
+        return f"Waduh, gagal proses pesannya nih: {res.get('hint', 'coba ulang ya.')}"
 
-    lines = [
-        "Hasil Ekstraksi & Penyimpanan:",
-        f"- Tipe: {extracted.get('type')}",
-        f"- Judul/Klien: {extracted.get('client_or_title') or '-'}",
-        f"- Waktu: {extracted.get('datetime_str') or '-'}",
-        f"- Catatan/Lokasi: {extracted.get('location_or_note') or '-'}",
-    ]
-    amount = int(extracted.get("amount") or 0)
-    if amount > 0:
-        lines.append(f"- Nominal: {_format_rupiah(amount)} ({extracted.get('finance_type')})")
-
+    parts: list[str] = []
     sched_res = save_results.get("schedule")
     if sched_res:
         if sched_res.get("status") == "success":
             s = sched_res.get("data", {})
-            lines.append(
-                f"\n[Jadwal Tersimpan] ID #{s.get('id')} | {s.get('date')} "
-                f"{s.get('start_time')}-{s.get('end_time')} - {s.get('title')}"
-            )
+            date_lbl = _friendly_date_label(str(s.get("date", "")))
+            loc = f" di {s['notes']}" if s.get("notes") else ""
+            parts.append(f"{s.get('title')} {date_lbl} jam {s.get('start_time')}{loc}")
         else:
-            lines.append(f"\n[Jadwal Gagal] {sched_res.get('hint')}")
+            parts.append(f"(jadwal gagal disimpan: {sched_res.get('hint')})")
 
     fin_res = save_results.get("finance")
     if fin_res:
         if fin_res.get("status") == "success":
             f = fin_res.get("data", {})
-            lines.append(
-                f"[Keuangan Tersimpan] ID #{f.get('id')} | {f.get('tx_type')} "
-                f"{_format_rupiah(int(f.get('amount', 0)))} ({f.get('date')})"
-            )
+            jenis = "pemasukan" if f.get("tx_type") == "income" else "pengeluaran"
+            desc = f" ({f['description']})" if f.get("description") else ""
+            parts.append(f"{jenis} {_format_rupiah(int(f.get('amount', 0)))}{desc}")
         else:
-            lines.append(f"[Keuangan Gagal] {fin_res.get('hint')}")
+            parts.append(f"(keuangan gagal disimpan: {fin_res.get('hint')})")
 
-    if not save_results:
-        lines.append(f"\nInfo: {res.get('hint', 'Tidak ada data yang disimpan.')}")
+    if not parts:
+        return f"Udah kebaca sih, tapi belum ada yang kesimpan: {res.get('hint', '')}"
 
-    return "\n".join(lines)
+    if len(parts) == 1 and not parts[0].startswith("("):
+        return f"Oke siap, udah dicatet ya: {parts[0]}."
+    return "Oke siap, udah dicatet ya:\n- " + "\n- ".join(parts)
 
 
 def _handle_text(text: str) -> str:
@@ -158,16 +216,18 @@ def _handle_text(text: str) -> str:
 
     if lower.startswith("/start") or lower.startswith("/help"):
         return (
-            "my-local-agent Telegram Worker aktif.\n"
-            "- Kirim/forward teks chat booking atau pengeluaran untuk diekstrak & disimpan otomatis.\n"
-            "- /jadwal : Lihat jadwal hari ini.\n"
-            "- /keuangan [today|week|month] : Lihat ringkasan keuangan."
+            "Halo! Bot asisten lokal udah aktif nih.\n"
+            "- Kirim chat jadwal/booking atau pengeluaran -> langsung aku catet otomatis.\n"
+            "- /jadwal : cek jadwal hari ini.\n"
+            "- /keuangan [today|week|month] : cek ringkasan uang.\n"
+            "- /status (atau tanya baterai/RAM/CPU) : cek kondisi laptop.\n"
+            "- Ngobrol biasa juga bisa langsung chat aja."
         )
 
     if lower.startswith("/jadwal"):
         today_str = _now_wib().strftime("%Y-%m-%d")
         res = get_schedules(date=today_str)
-        return _format_schedules_reply(f"Jadwal Hari Ini ({today_str}):", res)
+        return _format_schedules_reply(f"Jadwal hari ini ({today_str}):", res)
 
     if lower.startswith("/keuangan"):
         parts = stripped.split()
@@ -175,8 +235,17 @@ def _handle_text(text: str) -> str:
         res = get_finance_summary(period=period)
         return _format_finance_reply(period, res)
 
-    res = parse_wa_to_ops(raw_text=stripped, auto_save=True, model=DEFAULT_WA_MODEL)
-    return _format_wa_ops_reply(res)
+    if _SYSTEM_INTENT_RE.search(stripped):
+        return _format_system_reply(check_system_and_ports())
+
+    if _SCHEDULE_INTENT_RE.search(stripped) or _FINANCE_INTENT_RE.search(stripped):
+        res = parse_wa_to_ops(raw_text=stripped, auto_save=True, model=DEFAULT_MODEL)
+        return _format_wa_ops_reply(res)
+
+    chat_res = ask_local_ollama(prompt=stripped, context=_CASUAL_CHAT_CONTEXT, model=DEFAULT_MODEL)
+    if chat_res.get("status") == "success":
+        return str(chat_res.get("data", {}).get("reply") or "Siap, ada yang bisa aku bantu?")
+    return f"Lagi agak susah konek ke Ollama nih: {chat_res.get('hint', 'coba bentar lagi ya.')}"
 
 
 def _evening_reminder_loop(
@@ -184,7 +253,6 @@ def _evening_reminder_loop(
 ) -> None:
     """Send daily evening schedule reminder at 18:00 WIB."""
     now_start = _now_wib()
-    # Avoid firing retroactively if worker is started after 18:05 WIB
     last_reminded_date = (
         now_start.strftime("%Y-%m-%d")
         if (now_start.hour, now_start.minute) > (REMINDER_HOUR_WIB, REMINDER_MINUTE_WIB + 5)
@@ -202,7 +270,7 @@ def _evening_reminder_loop(
                 last_reminded_date = today_str
                 res = get_schedules(date=today_str)
                 msg = _format_schedules_reply(
-                    f"Pengingat Jadwal Malam ({today_str} - 18:00 WIB):",
+                    f"Pengingat jadwal malam ini ({today_str} - 18:00 WIB):",
                     res,
                     evening_only=True,
                 )
@@ -233,7 +301,7 @@ def run_worker() -> None:
     )
     reminder_thread.start()
 
-    log_stderr("telegram_worker.py aktif (long-polling Telegram + pengingat 18:00 WIB).")
+    log_stderr(f"telegram_worker.py aktif (model={DEFAULT_MODEL}, long-polling + pengingat 18:00 WIB).")
     offset: int | None = None
 
     try:
@@ -266,7 +334,6 @@ def run_worker() -> None:
 
                         chat_id = str(message.get("chat", {}).get("id", "")).strip()
                         if chat_id != allowed_chat_id:
-                            # Abaikan diam-diam pesan dari chat.id yang tidak diizinkan
                             continue
 
                         text = (message.get("text") or message.get("caption") or "").strip()

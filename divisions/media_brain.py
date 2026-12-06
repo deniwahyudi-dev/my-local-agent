@@ -18,11 +18,13 @@ from divisions.assistant import add_schedule, record_transaction
 from divisions.security import audit_logged, make_response, redact_secrets
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "qwen2.5:1.5b"
+DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
+OLLAMA_KEEP_ALIVE = "2m"
 MAX_DESC_CHARS = 1500
 MAX_TRANSCRIPT_CHARS = 3000
 VALID_OPS_TYPES = ("schedule", "finance", "both")
 VALID_FINANCE_TYPES = ("income", "expense")
+_HARI_ID = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
 
 _SYSTEM_INSTRUCTION = (
     "Anda adalah asisten lokal yang ringkas, jelas, dan akurat dalam Bahasa Indonesia. "
@@ -70,14 +72,23 @@ def ask_local_ollama(
 
     try:
         client = _get_ollama_client()
-        response = client.chat(
-            model=clean_model,
-            keep_alive="60s",
-            messages=[
+        chat_kwargs: dict[str, Any] = {
+            "model": clean_model,
+            "think": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "messages": [
                 {"role": "system", "content": _SYSTEM_INSTRUCTION},
                 {"role": "user", "content": user_content},
             ],
-        )
+        }
+        try:
+            response = client.chat(**chat_kwargs)
+        except ollama.ResponseError as exc:
+            if "think" in str(exc).lower():
+                chat_kwargs.pop("think", None)
+                response = client.chat(**chat_kwargs)
+            else:
+                raise
         raw_reply = response.message.content if hasattr(response, "message") else response["message"]["content"]
     except Exception as exc:
         return _ollama_error(exc, clean_model)
@@ -135,27 +146,31 @@ def parse_wa_to_ops(
         return make_response("error", None, "raw_text tidak boleh kosong.")
 
     clean_model = (model or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+    now = datetime.now()
+    tomorrow = now + timedelta(days=1)
+    today_label = f"{_HARI_ID[now.weekday()]}, {now.strftime('%Y-%m-%d')}"
+    tomorrow_label = f"{_HARI_ID[tomorrow.weekday()]}, {tomorrow.strftime('%Y-%m-%d')}"
 
     system_prompt = (
-        f"Waktu saat ini adalah {now_str}. "
+        f"Hari ini: {today_label} (jam {now.strftime('%H:%M')}). Besok: {tomorrow_label}. "
         "Anda adalah parser data operasional yang hanya mengeluarkan JSON valid sesuai skema. "
         "Pengguna aplikasi ini adalah Deni (penyedia jasa pijet panggilan & developer). "
-        "Sapaan 'Mas Deni' bukan nama klien. Jika chat berisi booking pijet atau transfer "
-        "DP/pembayaran masuk ke Deni, klasifikasikan finance_type sebagai 'income' dan isi "
-        "client_or_title dengan nama pengirim atau 'Booking Pijet'."
+        "Sapaan 'Mas Deni' bukan nama klien. Jika chat berisi pembayaran/DP masuk ke Deni, "
+        "klasifikasikan finance_type sebagai 'income'; jika pengeluaran atau belanja, klasifikasikan sebagai 'expense'. "
+        "Isi client_or_title secara akurat sesuai konteks asli pesan user, jangan mengarang judul default yang tidak ada di pesan."
     )
 
     schema_prompt = (
-        "Ekstrak teks chat WhatsApp berikut menjadi JSON VALID "
+        "Ekstrak teks pesan berikut menjadi JSON VALID "
         "tanpa teks tambahan di luar JSON, dengan persis key berikut:\n"
         '{"type": "schedule"|"finance"|"both", "client_or_title": str, '
         '"datetime_str": "YYYY-MM-DD HH:MM", "location_or_note": str, '
         '"amount": int, "finance_type": "income"|"expense"}\n'
-        "Aturan: jika tidak ada nominal uang isi amount=0; jika jadwal pijat/booking tanpa nominal isi type='schedule'; "
+        "Aturan: jika tidak ada nominal uang isi amount=0; jika hanya jadwal tanpa nominal isi type='schedule'; "
+        "jika hanya transaksi uang tanpa jadwal isi type='finance'; "
         "jika ada nominal pembayaran dan jadwal isi type='both'; "
-        "ubah kata relatif seperti 'nanti malam' (hari ini) atau 'besok' berdasarkan waktu saat ini pada system prompt.\n\n"
-        f"Teks WhatsApp:\n{clean_text}"
+        "ubah kata relatif seperti 'hari ini', 'nanti malam', atau 'besok' berdasarkan tanggal eksplisit pada system prompt.\n\n"
+        f"Teks pesan:\n{clean_text}"
     )
 
     try:
@@ -163,15 +178,21 @@ def parse_wa_to_ops(
         chat_kwargs: dict[str, Any] = {
             "model": clean_model,
             "format": "json",
-            "keep_alive": "60s",
+            "think": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": schema_prompt},
             ],
         }
-        if "qwen3" in clean_model.lower() or "r1" in clean_model.lower():
-            chat_kwargs["think"] = False
-        response = client.chat(**chat_kwargs)
+        try:
+            response = client.chat(**chat_kwargs)
+        except ollama.ResponseError as exc:
+            if "think" in str(exc).lower():
+                chat_kwargs.pop("think", None)
+                response = client.chat(**chat_kwargs)
+            else:
+                raise
         raw_json = response.message.content if hasattr(response, "message") else response["message"]["content"]
     except Exception as exc:
         return _ollama_error(exc, clean_model)
