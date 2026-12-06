@@ -3,6 +3,7 @@ name = "my-local-agent"
 version = "0.1.0"
 requires-python = ">=3.15"
 dependencies = [
+    "httpx>=0.29.0",
     "mcp[cli]<2",
     "mysql-connector-python>=26.10.0",
     "ollama>=0.6.5",

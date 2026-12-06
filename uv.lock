@@ -298,6 +298,7 @@ name = "my-local-agent"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "mcp", extra = ["cli"] },
     { name = "mysql-connector-python" },
     { name = "ollama" },
@@ -310,6 +311,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.29.0" },
     { name = "mcp", extras = ["cli"], specifier = "<2" },
     { name = "mysql-connector-python", specifier = ">=26.10.0" },
     { name = "ollama", specifier = ">=0.6.5" },
