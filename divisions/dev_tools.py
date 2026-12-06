@@ -34,7 +34,7 @@ MAX_FILE_LINES = 200
 MAX_TREE_LINES = 200
 MAX_TREE_DEPTH = 10
 MAX_GIT_LINES = 200
-MAX_COMMIT_DIFF_CHARS = 4000
+MAX_COMMIT_DIFF_CHARS = 2000
 GIT_TIMEOUT_SECONDS = 20
 WEB_CHECK_TIMEOUT = 10
 SSL_WARNING_DAYS = 14
@@ -647,7 +647,7 @@ def draft_git_commit(project_path: str, model: str = "qwen2.5:1.5b") -> dict[str
         )
 
     try:
-        diff_proc = _run_git(repo, "diff", "--staged")
+        diff_proc = _run_git(repo, "diff", "--staged", "--", ".", ":(exclude)uv.lock")
     except FileNotFoundError:
         return make_response(
             "error",
@@ -694,7 +694,7 @@ def draft_git_commit(project_path: str, model: str = "qwen2.5:1.5b") -> dict[str
     )
 
     try:
-        client = ollama.Client(host=ollama_host, timeout=60.0)
+        client = ollama.Client(host=ollama_host, timeout=45.0)
         chat_kwargs: dict[str, Any] = {
             "model": clean_model,
             "keep_alive": "60s",
